@@ -233,6 +233,7 @@ CLAUDE.md
 
 # Local data files
 /data/
+TestData/
 
 # Mac
 .DS_Store
