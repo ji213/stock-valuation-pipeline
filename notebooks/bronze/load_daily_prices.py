@@ -1,6 +1,7 @@
 # Databricks notebook source
 # Loads one trading day of prices from the landing volume into bronze.
-# Leave the trading_date box empty to load yesterday (New York time).
+# Set start_date and end_date to load a range (backfill). Otherwise it loads
+# trading_date, or yesterday (New York time) when that is empty too.
 # Run sql/setup/01_bronze.sql and 02_ops.sql once before the first run.
 # Execution starts at main(), called in the last cell.
 
@@ -13,11 +14,15 @@ from zoneinfo import ZoneInfo
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
+from src.date_ranges import read_date_range, weekdays_between
+from src.pipeline_log import write_log
+
 SOURCE = "massive"
 LANDING_ROOT = "/Volumes/workspace/bronze/landing/daily_prices"
 PRICES_TABLE = "workspace.bronze.daily_prices"
 REJECTS_TABLE = "workspace.bronze.daily_prices_rejects"
-LOG_TABLE = "workspace.ops.pipeline_log"
+TASK = "load_daily_prices"
+MAX_FAILURES_IN_A_ROW = 3
 MAX_REJECT_SHARE = 0.01  # fail the load above 1% rejected
 
 # (column, API field, type, required)
@@ -30,12 +35,6 @@ FIELDS: list[tuple[str, str, str, bool]] = [
     ("vwap", "vw", "double", False),
     ("trade_count", "n", "bigint", False),
 ]
-
-LOG_SCHEMA = """
-    run_id STRING, task STRING, trading_date DATE, status STRING, http_status INT,
-    rows_expected BIGINT, rows_loaded BIGINT, rows_rejected BIGINT, warnings STRING,
-    error_message STRING, downloaded_at TIMESTAMP, started_at TIMESTAMP, finished_at TIMESTAMP
-"""
 
 # COMMAND ----------
 
@@ -292,61 +291,91 @@ def load(trading_date: date, details: dict) -> tuple[str, str]:
 
 # COMMAND ----------
 
-# Appends one row to the log table.
-def write_log(
-    run_id: str,
-    started_at: datetime,
-    status: str,
-    details: dict,
-    error_message: str | None = None,
-) -> None:
-    row = (
-        run_id,
-        "load_daily_prices",
-        details.get("trading_date"),
-        status,
-        None,  # http_status: only API tasks have one
-        details.get("rows_expected"),
-        details.get("rows_loaded"),
-        details.get("rows_rejected"),
-        details.get("warnings"),
-        error_message,
-        details.get("downloaded_at"),
-        started_at,
-        datetime.now(timezone.utc),
-    )
-    spark.createDataFrame([row], LOG_SCHEMA).write.mode("append").saveAsTable(LOG_TABLE)
+# Loads one date and logs the outcome, success or not.
+def run_date(trading_date: date, run_id: str) -> tuple[str, str]:
+    started_at = datetime.now(timezone.utc)
+    details: dict = {"trading_date": trading_date}
+
+    try:
+        status, message = load(trading_date, details)
+    except Exception as error:
+        write_log(
+            spark, run_id, TASK, started_at, "failed",
+            error_message=f"{type(error).__name__}: {error}", **details,
+        )
+        raise  # the job must still fail so it can alert
+
+    write_log(spark, run_id, TASK, started_at, status, **details)
+    if details.get("warnings"):
+        print(f"Warnings for {trading_date}: {details['warnings']}")
+    return status, message
 
 # COMMAND ----------
 
-# Entry point: read parameters, run the load, log the outcome.
+def loaded_dates(start: date, end: date) -> set[date]:
+    rows = (
+        spark.table(PRICES_TABLE)
+        .filter(F.col("trading_date").between(start, end))
+        .select("trading_date")
+        .distinct()
+        .collect()
+    )
+    return {row["trading_date"] for row in rows}
+
+
+# Loads each weekday that is not in the table yet, oldest first.
+# One bad date does not stop the rest, but several in a row do.
+def load_range(start: date, end: date, run_id: str) -> str:
+    already = loaded_dates(start, end)
+    needed = [day for day in weekdays_between(start, end) if day not in already]
+    print(f"{len(already)} dates already loaded, {len(needed)} to check")
+
+    counts = {"success": 0, "skipped": 0}
+    failed: list[date] = []
+    failures_in_a_row = 0
+
+    for number, trading_date in enumerate(needed, start=1):
+        try:
+            status, message = run_date(trading_date, run_id)
+        except Exception as error:
+            print(f"[{number}/{len(needed)}] {trading_date}: FAILED {error}")
+            failed.append(trading_date)
+            failures_in_a_row += 1
+            if failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
+                raise RuntimeError(f"{failures_in_a_row} failures in a row. Stopping.") from error
+            continue
+
+        failures_in_a_row = 0
+        counts[status] += 1
+        print(f"[{number}/{len(needed)}] {message}")
+
+    summary = f"Loaded {counts['success']}, no files {counts['skipped']}, failed {len(failed)}."
+    if failed:
+        raise RuntimeError(f"{summary} Failed dates: {', '.join(map(str, failed))}")
+    return summary
+
+# COMMAND ----------
+
+# Entry point: a date range if one is given, otherwise a single date.
 def main() -> None:
-    # The job passes run_id; manual runs get a random one.
     dbutils.widgets.text("trading_date", "", "Trading date (YYYY-MM-DD)")
+    dbutils.widgets.text("start_date", "", "Start date (YYYY-MM-DD)")
+    dbutils.widgets.text("end_date", "", "End date (YYYY-MM-DD)")
     dbutils.widgets.text("run_id", "", "Job run ID (blank for manual runs)")
 
     requested = dbutils.widgets.get("trading_date").strip()
+    start_text = dbutils.widgets.get("start_date").strip()
+    end_text = dbutils.widgets.get("end_date").strip()
     run_id = dbutils.widgets.get("run_id").strip() or f"manual-{uuid.uuid4()}"
-    started_at = datetime.now(timezone.utc)
-    details: dict = {}
 
-    try:
-        trading_date = resolve_trading_date(requested)
-        details["trading_date"] = trading_date
-        print(f"Trading date: {trading_date}")
+    if start_text or end_text:
+        if requested:
+            raise ValueError("Set trading_date or a date range, not both")
+        start, end = read_date_range(start_text, end_text)
+        message = load_range(start, end, run_id)
+    else:
+        _, message = run_date(resolve_trading_date(requested), run_id)
 
-        status, message = load(trading_date, details)
-    except Exception as error:
-        error_message = f"{type(error).__name__}: {error}"[:2000]
-        write_log(run_id, started_at, "failed", details, error_message)
-        raise  # the job must still fail so it can alert
-
-    write_log(run_id, started_at, status, details)
-
-    if details.get("warnings"):
-        print(f"Warnings: {details['warnings']}")
-
-    # Exit outside the try block so it is never mistaken for an error
     dbutils.notebook.exit(message)
 
 # COMMAND ----------

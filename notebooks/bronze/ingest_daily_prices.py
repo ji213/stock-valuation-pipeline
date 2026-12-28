@@ -1,84 +1,60 @@
 # Databricks notebook source
 # Saves one trading day of prices to the landing volume, unchanged.
 # Leave the trading_date box empty to load yesterday (New York time).
+# Execution starts at main(), in the last cell.
 
-import json
-import os
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import requests
+from src.massive_prices import DownloadError, download_day
+from src.pipeline_log import write_log
 
-SOURCE = "massive"
-BASE_URL = "https://api.massive.com/v2/aggs/grouped/locale/us/market/stocks"
-LANDING_ROOT = "/Volumes/workspace/bronze/landing/daily_prices"
-
-# COMMAND ----------
-
-# Which date to load
-dbutils.widgets.text("trading_date", "", "Trading date (YYYY-MM-DD)")
-requested = dbutils.widgets.get("trading_date").strip()
-
-if requested:
-    trading_date = date.fromisoformat(requested)
-else:
-    trading_date = datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
-
-print(f"Trading date: {trading_date}")
+TASK = "ingest_daily_prices"
 
 # COMMAND ----------
 
-# Request the data. The key goes in a header so it is never part of the URL.
-key = dbutils.secrets.get(scope="stocks", key="massive_api_key")
-
-response = requests.get(
-    f"{BASE_URL}/{trading_date.isoformat()}",
-    params={"adjusted": "false"},
-    headers={"Authorization": f"Bearer {key}"},
-    timeout=60,
-)
-downloaded_at = datetime.now(timezone.utc)
-
-# Fail the run on 401, 403, 429, 500 and so on
-response.raise_for_status()
-body = response.json()
-
-if body.get("status") != "OK":
-    raise ValueError(f"Unexpected status: {body.get('status')}")
+def resolve_trading_date(requested: str) -> date:
+    if requested:
+        return date.fromisoformat(requested)
+    return datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
 
 # COMMAND ----------
 
-# Weekends and holidays have no results: stop without saving anything
-result_count = body.get("resultsCount", 0)
+def main() -> None:
+    dbutils.widgets.text("trading_date", "", "Trading date (YYYY-MM-DD)")
+    dbutils.widgets.text("run_id", "", "Job run ID (blank for manual runs)")
 
-if result_count == 0:
-    dbutils.notebook.exit(f"No prices for {trading_date}. Nothing saved.")
+    run_id = dbutils.widgets.get("run_id").strip() or f"manual-{uuid.uuid4()}"
+    started_at = datetime.now(timezone.utc)
+    trading_date = None
 
-if body.get("adjusted") is not False:
-    raise ValueError("Expected unadjusted prices")
+    try:
+        trading_date = resolve_trading_date(dbutils.widgets.get("trading_date").strip())
+        print(f"Trading date: {trading_date}")
+        api_key = dbutils.secrets.get(scope="stocks", key="massive_api_key")
+        result = download_day(trading_date, api_key)
+    except Exception as error:
+        write_log(
+            spark, run_id, TASK, started_at, "failed",
+            trading_date=trading_date,
+            http_status=error.http_status if isinstance(error, DownloadError) else None,
+            error_message=f"{type(error).__name__}: {error}",
+        )
+        raise  # the job must still fail so it can alert
+
+    write_log(
+        spark, run_id, TASK, started_at, result["status"],
+        trading_date=trading_date,
+        http_status=result["http_status"],
+        rows_expected=result["rows"],
+        downloaded_at=result["downloaded_at"],
+    )
+
+    if result["status"] == "skipped":
+        dbutils.notebook.exit(f"No prices for {trading_date}. Nothing saved.")
+    dbutils.notebook.exit(f"Saved {result['rows']} results for {trading_date}.")
 
 # COMMAND ----------
 
-# Save the original bytes, then the metadata. Each download gets its own file.
-folder = f"{LANDING_ROOT}/source={SOURCE}/trading_date={trading_date.isoformat()}"
-stamp = downloaded_at.strftime("%Y%m%dT%H%M%SZ")
-data_path = f"{folder}/{stamp}.json"
-meta_path = f"{folder}/{stamp}.meta.json"
-
-os.makedirs(folder, exist_ok=True)
-
-with open(data_path, "wb") as f:
-    f.write(response.content)
-
-metadata = {
-    "source": SOURCE,
-    "source_url": response.url,
-    "downloaded_at": downloaded_at.isoformat(),
-    "trading_date": trading_date.isoformat(),
-    "result_count": result_count,
-}
-
-with open(meta_path, "w") as f:
-    json.dump(metadata, f, indent=2)
-
-print(f"Saved {result_count} results to {data_path}")
+main()
