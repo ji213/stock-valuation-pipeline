@@ -20,3 +20,13 @@ CREATE TABLE IF NOT EXISTS workspace.bronze.daily_prices (
   ingested_at   TIMESTAMP
 )
 COMMENT 'Unadjusted daily prices, one row per ticker per trading date';
+
+CREATE TABLE IF NOT EXISTS workspace.bronze.daily_prices_rejects (
+  trading_date  DATE NOT NULL,
+  raw_record    STRING,
+  reason        STRING,
+  source        STRING,
+  downloaded_at TIMESTAMP,
+  ingested_at   TIMESTAMP
+)
+COMMENT 'Price records that failed validation, replaced one trading date at a time';
