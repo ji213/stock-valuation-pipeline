@@ -30,3 +30,17 @@ CREATE TABLE IF NOT EXISTS workspace.bronze.daily_prices_rejects (
   ingested_at   TIMESTAMP
 )
 COMMENT 'Price records that failed validation, replaced one trading date at a time';
+
+CREATE TABLE IF NOT EXISTS workspace.bronze.stock_splits (
+  split_id                     STRING NOT NULL,
+  ticker                       STRING NOT NULL,
+  execution_date               DATE   NOT NULL,
+  split_from                   DOUBLE NOT NULL,
+  split_to                     DOUBLE NOT NULL,
+  adjustment_type              STRING,
+  historical_adjustment_factor DOUBLE,
+  source                       STRING,
+  downloaded_at                TIMESTAMP,
+  ingested_at                  TIMESTAMP
+)
+COMMENT 'Stock splits as received, one row per source split ID';
