@@ -44,3 +44,13 @@ CREATE TABLE IF NOT EXISTS workspace.bronze.stock_splits (
   ingested_at                  TIMESTAMP
 )
 COMMENT 'Stock splits as received, one row per source split ID';
+
+CREATE TABLE IF NOT EXISTS workspace.bronze.stock_splits_rejects (
+  split_id      STRING,
+  raw_record    STRING,
+  reason        STRING,
+  source        STRING,
+  downloaded_at TIMESTAMP,
+  ingested_at   TIMESTAMP
+)
+COMMENT 'Split records that failed validation, a history with one set per download';
