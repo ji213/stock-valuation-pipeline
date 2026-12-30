@@ -222,6 +222,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+#Notes
+Notes/
 
 #claude
 CLAUDE.md
@@ -231,6 +233,8 @@ CLAUDE.md
 
 # Local data files
 /data/
+TestData/
+TestQueries/
 
 # Mac
 .DS_Store
