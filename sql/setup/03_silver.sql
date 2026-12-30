@@ -3,8 +3,7 @@ CREATE SCHEMA IF NOT EXISTS workspace.silver
 COMMENT 'Cleaned, standardized and adjusted data';
 
 -- One row per ticker per trading date. The job keeps that key unique; Delta does not.
--- Raw prices stay in bronze: raw price = adj price / split_factor,
--- raw volume = adj volume * split_factor.
+-- Values are rounded to 2 decimals. Exact raw values stay in bronze.
 CREATE TABLE IF NOT EXISTS workspace.silver.daily_prices (
   ticker             STRING    NOT NULL,
   trading_date       DATE      NOT NULL,
